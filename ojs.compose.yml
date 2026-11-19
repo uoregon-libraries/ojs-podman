@@ -24,8 +24,11 @@ x-ojs-env: &ojs-env
   OJS_SMTP_PORT: ${OJS_SMTP_PORT:-}
   OJS_ENVELOPE_SENDER: ${OJS_ENVELOPE_SENDER:-}
 
+# Servers pull our images, which GitHub builds (see "Images" in README.md).
+# The build sections are for local work.
 services:
   web:
+    image: ghcr.io/uoregon-libraries/ojs-web:${IMAGE_TAG:?IMAGE_TAG must be set}
     build:
       context: .
       target: web
@@ -43,6 +46,7 @@ services:
     restart: always
 
   worker:
+    image: ghcr.io/uoregon-libraries/ojs-worker:${IMAGE_TAG:?IMAGE_TAG must be set}
     build:
       context: .
       target: worker
@@ -58,6 +62,7 @@ services:
   # Runs OJS's scheduled tasks (reminders, usage stats, etc.) every minute, in
   # place of a host cron job
   scheduler:
+    image: ghcr.io/uoregon-libraries/ojs-scheduler:${IMAGE_TAG:?IMAGE_TAG must be set}
     build:
       context: .
       target: scheduler

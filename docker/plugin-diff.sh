@@ -20,7 +20,7 @@
 # unshare` when reading them directly.
 set -euo pipefail
 
-default_b=image:localhost/journals_web
+default_b=image:ghcr.io/uoregon-libraries/ojs-web:main
 
 usage() {
   echo "Usage: $0 <plugins dir | image:ref> [plugins dir | image:ref]"
@@ -31,7 +31,7 @@ usage() {
   echo "Examples:"
   echo "  $0 vols/plugins"
   echo "  $0 vols/plugins vols/other-plugins"
-  echo "  $0 --upgrade vols/plugins image:localhost/journals_web:pre-upgrade image:localhost/journals_web > restore.txt"
+  echo "  $0 --upgrade vols/plugins image:ghcr.io/uoregon-libraries/ojs-web:v3.5.0.3-1.0.1 image:ghcr.io/uoregon-libraries/ojs-web:v3.5.0.6-1.1.0 > restore.txt"
   exit 1
 }
 
@@ -64,19 +64,22 @@ in_both() {
   comm -12 <(lines "$1") <(lines "$2")
 }
 
+# Pulls the image if it isn't local, e.g., an old release's image
 image_id() {
-  podman image inspect --format '{{.Id}}' "${1#image:}"
+  local ref=${1#image:}
+  podman image exists "$ref" || podman pull -q "$ref" >/dev/null
+  podman image inspect --format '{{.Id}}' "$ref"
 }
 
 upgrade() {
   local vol_src=$1 old_src=$2 new_src=$3
 
-  # Building the new image moves the tag off the old one, so it's easy to end
-  # up passing the new image twice, which hides every core change
+  # Passing the new image twice (e.g., a local build that took the old one's
+  # tag) hides every core change
   if [[ $old_src == image:* && $new_src == image:* ]] &&
     [[ $(image_id "$old_src") == $(image_id "$new_src") ]]; then
-    echo "$old_src and $new_src are the same image. Tag the old image before" >&2
-    echo "building the new one, and pass that tag as the old image." >&2
+    echo "$old_src and $new_src are the same image. Pass the image the volume" >&2
+    echo "ran on as the old image." >&2
     exit 1
   fi
 

@@ -17,8 +17,11 @@ WorkingDirectory=%f
 # install in ~/.local/bin, not on a user manager's default PATH
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # No service names: compose.yml's includes decide what runs, so the unit
-# doesn't need editing when a service (e.g., scheduler) is added or removed
-ExecStart=podman compose up
+# doesn't need editing when a service (e.g., scheduler) is added or removed.
+# --no-build: servers pull images rather than build them, so live traffic
+# doesn't compete with a build. Compose pulls any image that's missing. See
+# "Images" in README.md.
+ExecStart=podman compose up --no-build
 ExecStop=podman compose down
 TimeoutStartSec=0
 Restart=always
