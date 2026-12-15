@@ -1,0 +1,111 @@
+# Builds our images and pushes them to GitHub's container registry, so servers
+# pull them rather than building on the same host as live traffic. See
+# "Images" in README.md.
+name: Build images
+
+on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+    # Main only rebuilds when something that goes into an image changed. (Tags
+    # always build: GitHub ignores paths for them.)
+    paths:
+      - "Dockerfile*"
+      - "docker/**"
+      - ".github/workflows/build-images.yml"
+
+  # Builds without pushing, to catch broken builds before they're merged
+  pull_request:
+    paths:
+      - "Dockerfile*"
+      - "docker/**"
+      - ".github/workflows/build-images.yml"
+
+  # Rebuilds without a code change, e.g., to pick up a PHP security fix. Run it
+  # from main (older tags don't have this workflow) and name the tag to build.
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag or branch to build, e.g., v3.5.0.6-1.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+# Builds of the same ref wait for each other, so an older build can't finish
+# last and push over a newer one
+concurrency:
+  group: build-images-${{ inputs.ref || github.ref_name }}
+
+env:
+  REGISTRY: ghcr.io/uoregon-libraries
+  REF: ${{ inputs.ref || github.ref_name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Blank (anything but a manual run) checks out what triggered the run
+          ref: ${{ inputs.ref }}
+
+      - name: Choose tags
+        id: tags
+        run: |
+          # Docker tags can't have slashes (e.g., a "feature/foo" branch)
+          tag=$(printf '%s' "${REF#refs/*/}" | tr -c 'A-Za-z0-9_.-' '-')
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          # A tag that never moves, for rolling back after a rebuild moves the
+          # other one
+          echo "stamp=$tag-$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+
+      # Nothing is cached between runs, and --pull fetches the base images
+      # fresh, so every run gets the latest base images (PHP, Caddy, etc.) and
+      # OS packages. (Within a run, the worker and scheduler reuse the web
+      # image's layers.)
+      - name: Build
+        env:
+          TAG: ${{ steps.tags.outputs.tag }}
+          STAMP: ${{ steps.tags.outputs.stamp }}
+        run: |
+          build() {
+            local image=$REGISTRY/$1
+            shift
+            docker build --pull \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+              --tag "$image:$TAG" --tag "$image:$STAMP" \
+              "$@" .
+            echo "$image" >> "$RUNNER_TEMP/images"
+          }
+
+          build ojs-web --target web
+          build ojs-worker --target worker
+          build ojs-scheduler --target scheduler
+          build ojs-proxy --file Dockerfile-caddy
+          build ojs-tps --file Dockerfile-tps
+          build ojs-smtpdebug --file Dockerfile-smtpdebug
+
+      # Pushes only once everything has built, so a failed build doesn't leave
+      # the registry with a mix of old and new images
+      - name: Push
+        if: github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tags.outputs.tag }}
+          STAMP: ${{ steps.tags.outputs.stamp }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          while read -r image; do
+            docker push --all-tags "$image"
+          done < "$RUNNER_TEMP/images"
+
+          {
+            echo "Pushed \`$TAG\` and \`$STAMP\` for:"
+            echo
+            sed 's/.*/- `&`/' "$RUNNER_TEMP/images"
+          } >> "$GITHUB_STEP_SUMMARY"

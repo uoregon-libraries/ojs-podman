@@ -1,5 +1,6 @@
 services:
   smtpdebug:
+    image: ghcr.io/uoregon-libraries/ojs-smtpdebug:${IMAGE_TAG:?IMAGE_TAG must be set}
     build:
       context: .
       dockerfile: Dockerfile-smtpdebug

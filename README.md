@@ -11,6 +11,7 @@ production or locally.
 The docker image definition (`Dockerfile`) is set up to give us as much
 consistency as possible across environments. No local code is copied into the
 image other than "wrapper" stuff like Apache overrides, entrypoint script, etc.
+GitHub builds the images, and servers pull them (see [Images](#images)).
 
 OJS's config is built into the image too: on startup, the entrypoint renders
 our base config into OJS's code directory, filling in values from the
@@ -132,8 +133,9 @@ Notes (mostly just for devs):
   and its log says what's missing.
 
 OJS reads a rendered copy of the config, which is read-only and only made at
-startup. So **after editing the base config, rebuild and run `up -d`**, and
-after editing `.env`, run `up -d`.
+startup. So **after editing the base config, rebuild and run `up -d`** (for
+servers, GitHub does the rebuild: see [Images](#images)), and after editing
+`.env`, run `up -d`.
 
 #### New site
 
@@ -242,6 +244,8 @@ Notes:
   `sudo` to switch users. It gets messy.
 - The unit runs `podman compose up` with no service names, so it starts
   everything `compose.yml` includes. Choose services there, not in the unit.
+- The unit never builds images: it pulls any that are missing (see
+  [Images](#images)).
 - Stopping the unit runs `podman compose down`, which removes the containers
   (not volumes). Container logs survive since they're in `CONTAINER_LOG_DIR`.
 
@@ -269,6 +273,76 @@ So when a task needs a volume's files:
   Don't remove and recreate it: `podman volume rm` doesn't delete a device
   directory's files, so the "new" volume still has them, and podman won't copy
   an image's files into a volume that isn't empty.
+
+## Images
+
+GitHub builds our images (`.github/workflows/build-images.yml`) and pushes them
+to its container registry, so servers pull them instead of building: a build
+on prod competes with live traffic for CPU and memory. Each service has its own
+image: `ghcr.io/uoregon-libraries/ojs-web`, and likewise `ojs-worker`,
+`ojs-scheduler`, `ojs-proxy`, `ojs-tps`, and `ojs-smtpdebug`.
+
+GitHub builds every release tag (see [Tagging in git](#tagging-in-git)), and
+main whenever a change touches an image (the Dockerfiles or `docker/`). It
+also builds pull requests that touch an image, without pushing, to catch broken
+builds. Nothing is cached between builds, so each one gets the latest base
+images (PHP, Caddy, etc.) and OS packages.
+
+Each build pushes two tags:
+
+- The git tag or branch it came from, e.g., `v3.5.0.6-1.1.0` or `main`.
+  Rebuilding moves this tag to the new images.
+- The same, plus when it was built (UTC), e.g.,
+  `v3.5.0.6-1.1.0-20261119-1530`. These never move, so they're how you roll
+  back a rebuild.
+
+`IMAGE_TAG` in `.env` chooses which tag to run. On servers, use the release tag
+that's checked out.
+
+Servers pull without logging in, so the packages must be public. GitHub makes
+a new package private, so its first push needs a visibility change in its
+package settings. (Nothing in the images is secret: secrets come from `.env`.)
+
+### Rebuilding without a code change
+
+When a base image gets a fix (e.g., a PHP security release), rebuild the
+release the servers run: in GitHub, go to Actions, "Build images", "Run
+workflow". Leave "Use workflow from" on main, since older tags don't have the
+workflow, and enter the release tag. Or with GitHub's CLI:
+
+```bash
+gh workflow run build-images.yml -f ref=v3.5.0.6-1.1.0
+```
+
+The run's summary lists the tags it pushed. Then deploy the new images.
+
+### Deploying new images
+
+After a rebuild, or after changing `IMAGE_TAG`, pull the images and restart the
+stack. As the podman user, from the checkout:
+
+```bash
+podman compose pull web worker scheduler proxy tps
+systemctl --user restart "ojs@$(systemd-escape --path "$PWD")"
+```
+
+Name the services (plus `smtpdebug` where the stack has it): a plain `pull`
+also pulls the database image, and a MariaDB upgrade shouldn't slip in with a
+PHP fix.
+
+To roll back a rebuild, set `IMAGE_TAG` to the previous build's dated tag
+(each package's page in GitHub lists them), and deploy that. Once a fixed
+build is out, set it back to the release tag: a dated tag never moves, so a
+server that runs one never gets rebuilds.
+
+### Local builds
+
+The compose files keep their `build` sections for working on the images
+locally. `podman compose build` builds images under the same names GitHub
+uses, and `up` runs whatever is local. But `up` pulls an image that isn't
+local instead of building it, and `pull` replaces your builds with GitHub's.
+So build before your first `up`, and after changing anything that goes into an
+image.
 
 ## Mirror prod to staging ("dev")
 
@@ -314,7 +388,7 @@ Then:
 - Stop dev and empty its db volume, since MariaDB only imports into an empty
   database. Don't `podman volume rm` it (see [Volume files](#volume-files)).
   ```bash
-  podman run --rm --entrypoint find -v ojs-dev_db:/vol localhost/ojs-dev_web /vol -mindepth 1 -delete
+  podman run --rm --entrypoint find -v ojs-dev_db:/vol docker.io/mariadb:12 /vol -mindepth 1 -delete
   ```
 - Configure dev's compose stack to mount the SQL in
 - Start the DB container, wait for the import to complete, and shut it down
@@ -412,6 +486,9 @@ Tags are now going to be in the format of `v<ojs version>-<release>`, e.g.,
 to make it clear what we've pushed up in terms of OJS. This is almost certainly
 worth revisiting because it's a pretty awful strategy, but we need *something*.
 
+Pushing a tag has GitHub build its images, tagged with the same name (see
+[Images](#images)).
+
 ### Email debugging
 
 If you want to be able to debug emails, you can use the included smtpdebug
@@ -461,6 +538,8 @@ our dev-slash-staging environment.
   - Check the PHP version with what the new OJS requires, and update
     `PHP_VERSION` in the Dockerfile if it's changed.
   - Update `OJS_VERSION` in the Dockerfile.
+- Release: once it's merged, tag it (see [Tagging in git](#tagging-in-git)).
+  GitHub then builds the images that upgrading a site needs.
 
 ### Upgrading a site
 
@@ -500,7 +579,8 @@ may not be where podman says they are (see [Volume files](#volume-files)).
    podman compose exec -u www-data web php lib/pkp/tools/jobs.php total
    ```
 2. Stop the stack, then update the checkout to the new version, since the next
-   steps use its scripts. Don't build yet: that waits for the backups.
+   steps use its scripts. (GitHub must have built its images already: see
+   [Updating the repo](#updating-the-repo).)
    ```bash
    systemctl --user stop "ojs@$(systemd-escape --path "$PWD")"
    ```
@@ -524,59 +604,57 @@ may not be where podman says they are (see [Volume files](#volume-files)).
      ./docker/volsync.sh --delete vol:ojs-prod_$vol /path/to/backups/ojs-files/$vol
    done
    ```
-4. Tag the current images, so they're still around after the build replaces
-   them. The plugin list (step 6) needs the old web image, and rolling back
-   needs all three.
+4. Switch to the new release's images: set `IMAGE_TAG` in `.env` to the new
+   release tag, and pull them. The old images keep their own tag, so they're
+   still around for the plugin list (step 5) and rolling back. The next steps
+   use `old` and `new` for the two tags:
    ```bash
-   for svc in web worker scheduler; do
-     podman tag localhost/ojs-prod_$svc localhost/ojs-prod_$svc:pre-upgrade
-   done
+   old=v3.5.0.3-1.0.1
+   new=v3.5.0.6-1.1.0
+   podman compose pull web worker scheduler proxy tps
    ```
-5. Rebuild the images (`podman compose build`). Consider pulling the latest PHP
-   image first, as well as using `--no-cache` to ensure a fully clean and
-   updated build.
-6. List the non-core plugins to put back. The list only has plugins neither
+5. List the non-core plugins to put back. The list only has plugins neither
    image has. Read the notes it prints about plugins that the new version adds
    to or drops from core.
    ```bash
-   podman unshare ./docker/plugin-diff.sh --upgrade $backup/plugins image:localhost/ojs-prod_web:pre-upgrade image:localhost/ojs-prod_web > $backup/restore.txt
+   podman unshare ./docker/plugin-diff.sh --upgrade $backup/plugins image:ghcr.io/uoregon-libraries/ojs-web:$old image:ghcr.io/uoregon-libraries/ojs-web:$new > $backup/restore.txt
    cat $backup/restore.txt
    ```
    Check the list by eye, too: it assumes the volume's core plugins came from
    the image that was running. If they came from an older image (e.g., an
    earlier upgrade didn't reset the volume), any core plugins dropped since
    then show up as non-core.
-7. Reset the plugins and cache volumes to the new image's files: empty each
+6. Reset the plugins and cache volumes to the new image's files: empty each
    one, and copy in the image's copy of that directory. Don't remove and
    recreate the volumes instead, which can leave the old files in place (see
    [Volume files](#volume-files)).
    ```bash
    podman run --rm --entrypoint sh \
      -v ojs-prod_plugins:/vols/plugins -v ojs-prod_cache:/vols/cache \
-     localhost/ojs-prod_web -ec '
+     ghcr.io/uoregon-libraries/ojs-web:$new -ec '
        for d in plugins cache; do
          find /vols/$d -mindepth 1 -delete
          cp -a /var/www/html/$d/. /vols/$d/
        done'
    ```
-8. For a build upgrade, you can put the non-core plugins back (bigger upgrades
+7. For a build upgrade, you can put the non-core plugins back (bigger upgrades
    require a plugin reinstall through the gallery UI):
    ```bash
    ./docker/volsync.sh --files-from=$backup/restore.txt $backup/plugins vol:ojs-prod_plugins
    ```
-9. Run OJS's upgrade tool. `check` should show the old and new versions you
+8. Run OJS's upgrade tool. `check` should show the old and new versions you
    expect. The upgrade can take a while, so keep its output.
    ```bash
    podman compose run --rm -T web setpriv --reuid=www-data --regid=www-data --init-groups php tools/upgrade.php check
    podman compose run --rm -T web setpriv --reuid=www-data --regid=www-data --init-groups php tools/upgrade.php upgrade | tee $backup/upgrade.log
    ```
-10. Shut down the database the steps above started, and start the stack
-    through systemd:
-    ```bash
-    podman compose down
-    systemctl --user start "ojs@$(systemd-escape --path "$PWD")"
-    ```
-11. Test the site with the checklist in PKP's guide ("Test the Upgrade"), and
+9. Shut down the database the steps above started, and start the stack
+   through systemd:
+   ```bash
+   podman compose down
+   systemctl --user start "ojs@$(systemd-escape --path "$PWD")"
+   ```
+10. Test the site with the checklist in PKP's guide ("Test the Upgrade"), and
     make sure every journal's theme loads, since most of prod's themes come
     from the gallery. To see which gallery plugins have newer releases for the
     new version (they can be upgraded from the gallery as usual):
@@ -584,19 +662,18 @@ may not be where podman says they are (see [Volume files](#volume-files)).
     podman compose exec -u www-data web php lib/pkp/tools/plugins.php list | grep installedVersionOlder
     ```
 
-Keep the backups and the `pre-upgrade` images until you're sure the upgrade
-worked. To roll back:
+Keep the backups until you're sure the upgrade worked. To roll back:
 
-- Stop the stack, check out the previous release, and tag each `pre-upgrade`
-  image as `latest` again
+- Stop the stack, check out the previous release, and set `IMAGE_TAG` back to
+  the old tag
 - Load `db.sql` into an *empty* database, e.g., by emptying the db volume and
   importing, like in [Mirror prod to staging](#mirror-prod-to-staging-dev).
   Loading it over the upgraded database leaves behind the tables the upgrade
   added, which can trip up the next upgrade attempt.
-- Reset the plugins and cache volumes (step 7, which now copies the old
-  image's files), then copy the whole plugins backup in: `./docker/volsync.sh
+- Reset the plugins and cache volumes (step 6, with `$old` in place of
+  `$new`), then copy the whole plugins backup in: `./docker/volsync.sh
   --delete $backup/plugins vol:ojs-prod_plugins`
-- Shut down the database and start the stack (step 10)
+- Shut down the database and start the stack (step 9)
 
 ## Custom OJS Work
 
