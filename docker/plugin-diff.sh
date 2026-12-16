@@ -20,7 +20,7 @@
 # unshare` when reading them directly.
 set -euo pipefail
 
-default_b=image:ghcr.io/uoregon-libraries/ojs-web:main
+default_b=image:ghcr.io/uoregon-libraries/ojs-web:dev
 
 usage() {
   echo "Usage: $0 <plugins dir | image:ref> [plugins dir | image:ref]"
