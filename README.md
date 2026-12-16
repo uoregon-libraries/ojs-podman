@@ -299,9 +299,10 @@ Each build pushes two tags:
 `IMAGE_TAG` in `.env` chooses which tag to run. On servers, use the release tag
 that's checked out.
 
-Servers pull without logging in, so the packages must be public. GitHub makes
-a new package private, so its first push needs a visibility change in its
-package settings. (Nothing in the images is secret: secrets come from `.env`.)
+Servers pull without logging in, so the packages must be public. (Nothing in
+the images is secret: secrets come from `.env`.) So far, new packages have come
+out public on their own, but if one doesn't, change its visibility in its
+package settings.
 
 ### Rebuilding without a code change
 
