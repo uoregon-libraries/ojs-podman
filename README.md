@@ -765,36 +765,3 @@ upgrade added, which can trip up the next upgrade. It also resets the cache to
 the old image's files, and puts back the whole plugins backup. Then check out
 the previous release, set `IMAGE_TAG` back to its tag, and start the stack.
 (A release from before `IMAGE_TAG` builds its own images instead.)
-
-## Custom OJS Work
-
-We don't yet have a setup for doing actual OJS dev: right now the "dev" compose
-example is more for running a test of the app locally and figuring out things
-like settings in a safe environment.
-
-To do development, you could clone an OJS fork and mount that into a running
-container at `/var/www/html`. But be aware that will result in a really weird
-local filesystem, and you'll have to do some manual work to get things up and
-running. The config file will need to be rendered from the base config (or
-recreated by OJS), and the public and cache directories, which are currently
-volumes, will be a bit of a mess with how docker and podman manage a volume
-that's mounted in as a subdirectory of another volume (your OJS code would be
-the parent directory).
-
-Ideas:
-
-- Go back to the approach of a wholly separate prod and dev compose file,
-  instead of trying to have a shared base. The prod config would define volumes
-  for data we need to be able to preserve across container startups, while in
-  dev there would be a single volume for everything in `/var/www/html`.
-- Look into compose providers for podman that allow the `!reset` directive so
-  volumes could be reset if needed, allowing dev to be volume-free if we truly
-  want that, while keeping the setup more flexible.
-- Provide an override example for dev which simply changes the volume targets.
-  e.g., "public-files" could be `/var/local/foo` instead of
-  `/var/www/html/public`, making it effectively unused.
-- Don't mount the base dir at all: mount in directories that are relevant for
-  editing code one at a time (e.g., `templates`, `js`, ...). Tedious, but keeps
-  things consistent with how we do most compose projects. Big downside would be
-  not remembering to mount something you're editing, and wondering why changes
-  aren't reflected.
