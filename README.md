@@ -294,8 +294,14 @@ doesn't affect it. The first one is a full copy, though, so make sure there's
 room.
 
 - `--no-files` skips the private and public files
+- `--keep <count>` deletes all but the newest `<count>` snapshots, counting the
+  new one, once it's done. Don't keep upgrade snapshots (see [Upgrading a
+  site](#upgrading-a-site)) in the same directory as scheduled backups that use
+  `--keep`, or they'll be deleted with the rest.
+- A run that fails leaves its snapshot as `<snapshot>.partial`, which `--keep`
+  and later runs ignore. Delete it once you've seen what went wrong.
 - Like the volumes' files, the snapshots' files belong to subuids (see [Volume
-  files](#volume-files)), so delete an old snapshot with `podman unshare rm -rf
+  files](#volume-files)), so delete one yourself with `podman unshare rm -rf
   /path/to/backups/<snapshot>`
 - The cache isn't backed up, since OJS rebuilds it
 - `.env` isn't backed up either, but a restored site needs the same secrets

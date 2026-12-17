@@ -15,6 +15,11 @@
 # snapshots doesn't affect it. (The first one is a full copy, though, so make
 # sure there's room.)
 #
+# A run builds its snapshot as <name>.partial, and only renames it when it's
+# done. So a failed run's snapshot is never mistaken for a good one: it's never
+# hard-linked against, or counted (or deleted) by --keep. It's left for you to
+# look at, and delete.
+#
 # Run it from the checkout as the podman user. The database must be running,
 # but the rest of the site doesn't have to be stopped: the dump is a
 # consistent snapshot of the database. Files can change during the copy,
@@ -26,18 +31,34 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 [--no-files] <backup dir>"
+  echo "Usage: $0 [--no-files] [--keep <count>] <backup dir>"
   echo
   echo "--no-files skips the private and public files, e.g., for a test"
   echo "upgrade, which doesn't need them."
+  echo
+  echo "--keep deletes all but the newest <count> snapshots (counting the new"
+  echo "one) once the new one is done."
   exit 1
 }
 
 files=1
-if [[ ${1:-} == --no-files ]]; then
-  files=0
-  shift
-fi
+keep=
+while [[ ${1:-} == --* ]]; do
+  case $1 in
+    --no-files)
+      files=0
+      shift
+      ;;
+    --keep)
+      if [[ ! ${2:-} =~ ^[1-9][0-9]*$ ]]; then
+        usage
+      fi
+      keep=$2
+      shift 2
+      ;;
+    *) usage ;;
+  esac
+done
 if [[ $# -ne 1 ]]; then
   usage
 fi
@@ -51,7 +72,11 @@ umask 077
 root=$(realpath -m "$1")
 mkdir -p "$root"
 snap=$root/$(date +%Y%m%d-%H%M%S)
-mkdir "$snap"
+work=$snap.partial
+mkdir "$work"
+
+# Matches finished snapshots' names, and nothing else
+snapshot_glob='[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]'
 
 vols=(plugins)
 if [[ $files == 1 ]]; then
@@ -69,23 +94,20 @@ if ! running_services | grep -qx db; then
 fi
 wait_for_db
 
-# A failed dump stays in db.sql.partial, so it can't be mistaken for a good
-# one. mariadb-dump's last line says "Dump completed" when it finishes.
-echo "Dumping the database to $snap/db.sql" >&2
+# mariadb-dump's last line says "Dump completed" when it finishes
+echo "Dumping the database to $work/db.sql" >&2
 db_sh 'mariadb-dump --single-transaction -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' \
-  </dev/null >"$snap/db.sql.partial"
-if [[ $(tail -n1 "$snap/db.sql.partial") != *"Dump completed"* ]]; then
-  echo "The dump didn't finish: see $snap/db.sql.partial" >&2
+  </dev/null >"$work/db.sql"
+if [[ $(tail -n1 "$work/db.sql") != *"Dump completed"* ]]; then
+  echo "The dump didn't finish: see $work/db.sql" >&2
   exit 1
 fi
-mv "$snap/db.sql.partial" "$snap/db.sql"
 
-# Prints the newest copy of a volume in an earlier snapshot, if there is one.
-# The pattern skips anything that isn't a snapshot.
+# Prints the newest copy of a volume in a finished snapshot, if there is one
 previous() {
   local dir found=
-  for dir in "$root"/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]/"$1"; do
-    if [[ $dir != "$snap"/* && -d $dir ]]; then
+  for dir in "$root"/$snapshot_glob/"$1"; do
+    if [[ -d $dir ]]; then
       found=$dir
     fi
   done
@@ -104,8 +126,26 @@ for vol in "${vols[@]}"; do
     opts+=(--exclude=/temp/)
   fi
 
-  ./docker/volsync.sh "${opts[@]}" "vol:$(volume "$vol")" "$snap/$vol"
+  ./docker/volsync.sh "${opts[@]}" "vol:$(volume "$vol")" "$work/$vol"
 done
 
+# -T: if $snap somehow exists, fail rather than move the new one inside it
+mv -T "$work" "$snap"
 echo "Backed up to $snap" >&2
+
+# Snapshots sort oldest first by name. This never deletes the new one, even if
+# the clock went backwards and it sorts first.
+if [[ -n $keep ]]; then
+  snaps=()
+  for dir in "$root"/$snapshot_glob; do
+    if [[ -d $dir && $dir != "$snap" ]]; then
+      snaps+=("$dir")
+    fi
+  done
+  for ((i = 0; i < ${#snaps[@]} - (keep - 1); i++)); do
+    echo "Deleting old snapshot ${snaps[i]}" >&2
+    podman unshare rm -rf -- "${snaps[i]}"
+  done
+fi
+
 echo "$snap"
