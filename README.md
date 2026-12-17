@@ -428,11 +428,6 @@ OJS keeps core and non-core plugins in the same directory.
 *("Development" in this case means running OJS locally, not doing work on the
 OJS project itself.)*
 
-Local development is currently just for standing up an empty OJS site just to
-prepare for production. Once we're in production we'll likely alter this a lot
-so that local dev is useful for testing out prod data with new themes, plugins,
-etc.
-
 ### Mirroring production locally
 
 There are scripts to help copy data through ssh from inside running containers:
