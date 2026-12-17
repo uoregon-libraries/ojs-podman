@@ -544,7 +544,13 @@ our dev-slash-staging environment.
 
 ### Upgrading a site
 
-Also done in dev. Get a fresh mirror of prod (see [Mirror prod to
+This should really be done on staging to get a real idea what production's
+process will be. In a local environment, devs can verify that the process
+worked, but don't have the expertise to properly test. It's manual and tedious
+enough that it's really best to just go straight to dev/staging where real
+users can test it out.
+
+Get a fresh mirror of prod (see [Mirror prod to
 staging](#mirror-prod-to-staging-dev)), and only upgrade prod when the dev
 upgrade is good.
 
