@@ -478,9 +478,9 @@ username, the server, prod's compose project, etc.), and set those in it.
 - `./docker/rsync-from-prod.sh /path/to/mirror` copies prod's public files,
   private files, and plugins into `/path/to/mirror/public-files`, etc.
 
-Production's files are *huge*, so be prepared for a slow mirror the first time.
-If you keep the mirror long-term, though, later ones are faster since they use
-rsync.
+Production volumes are *huge*, so be prepared for a slow mirror the first time.
+If you keep the data long-term, though, subsequent mirrors are faster since we
+use rsync.
 
 Don't just set up your compose stack to use all the mirrored volumes directly!
 The public and private files are probably fine to use, but mirrored plugins
@@ -550,7 +550,7 @@ database upgrades, plugin changes, etc.
 
 [ojs-upgrade]: <https://docs.pkp.sfu.ca/dev/upgrade-guide/en/>
 
-### Updating the repo
+### Local dev: updating the repo
 
 This can be done in a local development instance with no risk to production or
 our dev-slash-staging environment.
@@ -579,13 +579,12 @@ our dev-slash-staging environment.
 - Release: once it's merged, tag it (see [Tagging in git](#tagging-in-git)).
   GitHub then builds the images that upgrading a site needs.
 
-### Testing an upgrade locally
+### Local dev: testing the upgrade
 
 Before staging, try the upgrade on a local copy of prod. It takes a few
-minutes, and shows whether the upgrade itself works (OJS's upgrade tool,
-plugins, themes) before it costs anybody else's time. It can't replace
-staging, though: devs can see that the upgrade worked, but journal staff are
-the ones who know whether OJS still works for them.
+minutes, and gives a check sanity check that things aren't broken in an obvious
+way. Staging is still required, though: devs can see that the upgrade worked,
+but journal staff are the ones who know whether OJS still works for them.
 
 It follows the same [steps](#steps) as a server, except:
 
@@ -598,17 +597,14 @@ It follows the same [steps](#steps) as a server, except:
 
 You'll need:
 
-- A local stack (see [Setup](#setup)) whose `compose.override.yml` mounts
-  `./exports/db` into the db service, as `compose.override-example.yml` shows.
-  When the database volume is empty, MariaDB loads every `.sql` file in that
-  directory, in name order, so keep only prod's dump there.
-- `OJS_SMTP_SERVER` in `.env` left on `smtpdebug`: prod's data has real
-  people's email addresses, and OJS sends them reminders on its own schedule
+- A local stack (see [Setup](#setup)) with most of the dev defaults kept, and
+  `./exports/db` mounted into the db service (uncomment the mount from the
+  example compose override)
 - Prod's database and plugins (see [Mirroring production
-  locally](#mirroring-production-locally)):
+  locally](#mirroring-production-locally)).
   ```bash
   ./docker/mirror.sh
-  ./docker/rsync-from-prod.sh /path/to/mirror
+  ./docker/rsync-from-prod.sh [/path/to/mirror]
   ```
 
 Then, from the checkout:
@@ -618,15 +614,12 @@ Then, from the checkout:
    podman compose down
    podman compose build
    ```
-2. Load prod's data: empty the database volume, so MariaDB loads
-   `exports/db` the next time it starts, and replace the plugins with prod's.
-   Use your compose project's name in place of `journals`:
-   ```bash
-   podman run --rm --entrypoint find -v journals_db:/vol docker.io/mariadb:12 /vol -mindepth 1 -delete
-   ./docker/volsync.sh --delete /path/to/mirror/plugins vol:journals_plugins
-   ```
+2. Load prod's data: empty the database volume, so MariaDB loads `exports/db`
+   the next time it starts, and use prod's data in your local volumes. Make
+   sure your compose setup will use the synced data!
 3. Back up, and list the plugins to put back, passing the release tag prod
-   runs:
+   runs. (Re-create volumes if you're a `podman-compose down -v` addict, e.g.,
+   `podman compose up --no-start && pc down`):
    ```bash
    ./docker/upgrade.sh prepare --no-files ./backups v3.5.0.6-1.0.0
    ```
@@ -640,9 +633,6 @@ Then, from the checkout:
 5. Start the stack and try the site at <http://localhost:8080>. To log in, give
    your prod account a local password (see [Setting up
    admins](#setting-up-admins)).
-   ```bash
-   podman compose up -d
-   ```
 
 To try again (e.g., after fixing something), stop the stack and roll back,
 which puts back prod's database and plugins from the snapshot. Then go back to
@@ -654,7 +644,7 @@ podman compose down
 ./docker/upgrade.sh rollback backups/<snapshot>
 ```
 
-### Upgrading a site
+### Staging / Production
 
 Upgrade staging first, on a fresh mirror of prod (see [Mirror prod to
 staging](#mirror-prod-to-staging-dev)), so journal staff can test it. Only
