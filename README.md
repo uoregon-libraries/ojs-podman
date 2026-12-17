@@ -467,20 +467,25 @@ OJS project itself.)*
 
 ### Mirroring production locally
 
-There are scripts to help copy data through ssh from inside running containers:
-`docker/mirror.sh` (for SQL) and `docker/rsync-from-prod.sh` (for volumes).
-They're not getting documented here for the moment, just read the scripts. They
-need a rename and maybe a merge, they're a bit confusing, but they get you SQL
-data and volume exports.
+Two scripts copy prod's data over ssh. They rely on the server-side setup from
+our "podman-rsync-proxy" project, and read the server's details from
+`docker/mirror-vars.sh`, which isn't in git: see what the scripts use (your ssh
+username, the server, prod's compose project, etc.), and set those in it.
 
-Production volumes are *huge*, so be prepared for a slow mirror the first time.
-If you keep the data long-term, though, subsequent mirrors are faster since we
-use rsync.
+- `./docker/mirror.sh` dumps prod's database into `exports/db/001-struct.sql`
+  and `exports/db/002-data.sql`. It skips prod's sessions (see [Sessions and
+  cookies](#sessions-and-cookies)).
+- `./docker/rsync-from-prod.sh /path/to/mirror` copies prod's public files,
+  private files, and plugins into `/path/to/mirror/public-files`, etc.
+
+Production's files are *huge*, so be prepared for a slow mirror the first time.
+If you keep the mirror long-term, though, later ones are faster since they use
+rsync.
 
 Don't just set up your compose stack to use all the mirrored volumes directly!
-The public and private files are probably fine to use, but prod's config will
-definitely not work in local dev, and mirrored plugins need special handling in
-an upgrade (see [Upgrading a site](#upgrading-a-site)).
+The public and private files are probably fine to use, but mirrored plugins
+need special handling in an upgrade (see [Testing an upgrade
+locally](#testing-an-upgrade-locally)).
 
 ### Setting up admins
 
@@ -574,17 +579,86 @@ our dev-slash-staging environment.
 - Release: once it's merged, tag it (see [Tagging in git](#tagging-in-git)).
   GitHub then builds the images that upgrading a site needs.
 
+### Testing an upgrade locally
+
+Before staging, try the upgrade on a local copy of prod. It takes a few
+minutes, and shows whether the upgrade itself works (OJS's upgrade tool,
+plugins, themes) before it costs anybody else's time. It can't replace
+staging, though: devs can see that the upgrade worked, but journal staff are
+the ones who know whether OJS still works for them.
+
+It follows the same [steps](#steps) as a server, except:
+
+- It loads prod's data into your local stack, rather than mirroring it on the
+  server
+- You build the new images rather than pulling them, so `IMAGE_TAG` stays
+  `dev`
+- You start and stop the stack with `podman compose`, not systemd
+- It skips the private and public files, which the upgrade doesn't touch
+
+You'll need:
+
+- A local stack (see [Setup](#setup)) whose `compose.override.yml` mounts
+  `./exports/db` into the db service, as `compose.override-example.yml` shows.
+  When the database volume is empty, MariaDB loads every `.sql` file in that
+  directory, in name order, so keep only prod's dump there.
+- `OJS_SMTP_SERVER` in `.env` left on `smtpdebug`: prod's data has real
+  people's email addresses, and OJS sends them reminders on its own schedule
+- Prod's database and plugins (see [Mirroring production
+  locally](#mirroring-production-locally)):
+  ```bash
+  ./docker/mirror.sh
+  ./docker/rsync-from-prod.sh /path/to/mirror
+  ```
+
+Then, from the checkout:
+
+1. Check out the new version, stop the stack, and build the new images:
+   ```bash
+   podman compose down
+   podman compose build
+   ```
+2. Load prod's data: empty the database volume, so MariaDB loads
+   `exports/db` the next time it starts, and replace the plugins with prod's.
+   Use your compose project's name in place of `journals`:
+   ```bash
+   podman run --rm --entrypoint find -v journals_db:/vol docker.io/mariadb:12 /vol -mindepth 1 -delete
+   ./docker/volsync.sh --delete /path/to/mirror/plugins vol:journals_plugins
+   ```
+3. Back up, and list the plugins to put back, passing the release tag prod
+   runs:
+   ```bash
+   ./docker/upgrade.sh prepare --no-files ./backups v3.5.0.6-1.0.0
+   ```
+   Starting the database loads prod's dump first, so this can take a minute or
+   two (and the first time, pulling prod's images can take much longer). Check
+   the plugin list it prints, as in the server [steps](#steps).
+4. Upgrade, with the snapshot `prepare` printed:
+   ```bash
+   ./docker/upgrade.sh apply backups/<snapshot>
+   ```
+5. Start the stack and try the site at <http://localhost:8080>. To log in, give
+   your prod account a local password (see [Setting up
+   admins](#setting-up-admins)).
+   ```bash
+   podman compose up -d
+   ```
+
+To try again (e.g., after fixing something), stop the stack and roll back,
+which puts back prod's database and plugins from the snapshot. Then go back to
+step 4. Ignore what rollback says about the checkout and `IMAGE_TAG`: that's for
+servers.
+
+```bash
+podman compose down
+./docker/upgrade.sh rollback backups/<snapshot>
+```
+
 ### Upgrading a site
 
-This should really be done on staging to get a real idea what production's
-process will be. In a local environment, devs can verify that the process
-worked, but don't have the expertise to properly test. It's manual and tedious
-enough that it's really best to just go straight to dev/staging where real
-users can test it out.
-
-Get a fresh mirror of prod (see [Mirror prod to
-staging](#mirror-prod-to-staging-dev)), and only upgrade prod when the dev
-upgrade is good.
+Upgrade staging first, on a fresh mirror of prod (see [Mirror prod to
+staging](#mirror-prod-to-staging-dev)), so journal staff can test it. Only
+upgrade prod when the staging upgrade is good.
 
 #### Plugins
 
