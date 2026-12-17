@@ -274,6 +274,37 @@ So when a task needs a volume's files:
   directory's files, so the "new" volume still has them, and podman won't copy
   an image's files into a volume that isn't empty.
 
+## Backups
+
+`docker/backup.sh` backs up a site's database, plugins, private files, and
+public files. Run it as the podman user, from the checkout, while the database
+is running. The rest of the site can keep running: the database dump is a
+consistent snapshot, though files can change while they're copied.
+
+```bash
+./docker/backup.sh /path/to/backups
+```
+
+Each run makes a new snapshot directory named for when it started (e.g.,
+`/path/to/backups/20261217-140501`), with `db.sql` and a directory per volume.
+The files are huge, so a snapshot hard-links every file that hasn't changed
+since the snapshot before it, and only takes up the space of the database dump
+and what changed. Each snapshot is still a complete copy: deleting older ones
+doesn't affect it. The first one is a full copy, though, so make sure there's
+room.
+
+- `--no-files` skips the private and public files
+- Like the volumes' files, the snapshots' files belong to subuids (see [Volume
+  files](#volume-files)), so delete an old snapshot with `podman unshare rm -rf
+  /path/to/backups/<snapshot>`
+- The cache isn't backed up, since OJS rebuilds it
+- `.env` isn't backed up either, but a restored site needs the same secrets
+  (see `.env.example`), so keep a copy somewhere safe
+- To restore, stop the site, load `db.sql` into an empty database, and copy
+  the volumes back with `volsync.sh --delete`. `docker/upgrade.sh rollback`
+  does this for the database and plugins (see [Upgrading a
+  site](#upgrading-a-site)).
+
 ## Images
 
 GitHub builds our images (`.github/workflows/build-images.yml`) and pushes them
