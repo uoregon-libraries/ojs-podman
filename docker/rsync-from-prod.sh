@@ -13,8 +13,11 @@ if [ -z "$dest" ]; then
   exit 1
 fi
 
-# rsync creates each volume's folder, but not a missing parent
-mkdir -p "$dest"
+if [ ! -d "$dest" ]; then
+  echo "Error: '$dest' isn't a directory. Create it first if that's really where"
+  echo "your mirror should go."
+  exit 1
+fi >&2
 
 for syncdir in public-files private-files plugins; do
   SECONDS=0
