@@ -423,15 +423,16 @@ export devpath=/path/to/ojs/dev
 
 Then:
 
-- Stop dev and empty its db volume, since MariaDB only imports into an empty
-  database. Don't `podman volume rm` it (see [Volume files](#volume-files)).
+- Stop dev if it's running
+- Empty dev's db volume. `podman volume rm` is easiest, but if you mounted the
+  volume's files, you'll have to do something like this:
   ```bash
   podman run --rm --entrypoint find -v journals-dev_db:/vol docker.io/mariadb:12 /vol -mindepth 1 -delete
   ```
 - Configure dev's compose stack to mount the SQL in
 - Start the DB container, wait for the import to complete, and shut it down
 - Remove the SQL override
-- Start the stack via systemd (see [Running under systemd](#running-under-systemd))
+- Start the stack
 
 ### Sessions and cookies
 
@@ -646,7 +647,7 @@ podman compose down
 
 ### Staging / Production
 
-Upgrade staging first, on a fresh mirror of prod (see [Mirror prod to
+*Upgrade staging first*, on a fresh mirror of prod (see [Mirror prod to
 staging](#mirror-prod-to-staging-dev)), so journal staff can test it. Only
 upgrade prod when the staging upgrade is good.
 
@@ -677,6 +678,25 @@ Run everything as the podman user, from the checkout (e.g.,
 steps, `prepare` and `apply`, so you can check its plugin list in between. It
 never starts or stops the site, so it works the same on servers and locally.
 
+**Dev / staging notes FIRST**:
+
+- Use podman compose directly, not systemd. Systemd will work, but it adds
+  complexity and makes things extra confusing because the name is so similar to
+  the production name. Demos / staging environments rarely need to run for more
+  than a week, and losing them after a reboot is almost never a big deal. If
+  you do go with systemd, start all the tests with staging and only kick off
+  the systemd process when the rest has worked - it's a lot faster when you
+  make mistakes in the staged upgrade.
+- You don't need to worry about taking the stack down gracefully (steps 1 and 2
+  can just be `podman compose down`)
+  - **Do not** use `podman compose down -v`. If you happen to be in the wrong
+    directory, you will be a very sad panda.
+- *Grab a fresh mirror of production after taking the stack down*! Don't keep
+  wasting time like I did, staging an upgrade against the wrong data!
+  - Read the *entire* "mirror to staging" section.
+- On step 4, *use `--no-files`!!* We don't want to backup staging's files,
+  they're already a mirror of prod and eat a lot of disk!
+
 1. Wait for the job queue to be empty. (`prepare` checks too, but by then the
    site is stopped, so it's quicker to check now.)
    ```bash
@@ -695,7 +715,7 @@ never starts or stops the site, so it works the same on servers and locally.
    podman compose pull web worker scheduler proxy tps
    ```
 4. Back up the site, and list the plugins to put back. Pass the release tag the
-   site ran before the upgrade (or a full image name):
+   site ran *before the upgrade* (or a full image name):
    ```bash
    ./docker/upgrade.sh prepare /path/to/backups v3.5.0.6-1.0.0
    ```
