@@ -41,11 +41,14 @@
 	# Emails captured by the smtpdebug service (dev / staging only). This is
 	# inert unless smtpdebug.compose.yml mounts the log volume: the file matcher
 	# fails when the directory doesn't exist, and the request goes to OJS.
+	#
+	# The trailing slash means "must be a directory". Don't set root to the
+	# directory itself with "try_files /": Caddy 2.11.9 stopped matching that.
 	@smtpdebug {
 		path /smtp-debug-logs /smtp-debug-logs/*
 		file {
-			root /var/local/smtp-debug-logs
-			try_files /
+			root /var/local
+			try_files /smtp-debug-logs/
 		}
 	}
 	handle @smtpdebug {
