@@ -266,7 +266,7 @@ So when a task needs a volume's files:
   unshare`) on the directory that really holds a volume's files. Name a volume
   as `vol:<name>`:
   ```bash
-  ./docker/volsync.sh vol:ojs-prod_plugins /path/to/backup/plugins
+  ./docker/volsync.sh vol:journals-prod_plugins /path/to/backup/plugins
   ```
 - To start a volume over, empty it from a container that mounts it (e.g., the
   dev db volume in [Mirror prod to staging](#mirror-prod-to-staging-dev)).
@@ -393,11 +393,11 @@ rsync and SQL exports.
 # (ssh into the server as the podman user, and cd to the dev checkout)
 
 # Mirror raw files (see "Volume files" above for why this uses volsync.sh)
-./docker/volsync.sh -vP --delete --exclude=usageStats/archive/ --exclude=temp/ vol:ojs-prod_private-files vol:ojs-dev_private-files
-./docker/volsync.sh -vP --delete vol:ojs-prod_public-files vol:ojs-dev_public-files
+./docker/volsync.sh -vP --delete --exclude=usageStats/archive/ --exclude=temp/ vol:journals-prod_private-files vol:journals-dev_private-files
+./docker/volsync.sh -vP --delete vol:journals-prod_public-files vol:journals-dev_public-files
 
 # Read "Mirroring plugins" below before using this to test an upgrade
-./docker/volsync.sh -vP --delete vol:ojs-prod_plugins vol:ojs-dev_plugins
+./docker/volsync.sh -vP --delete vol:journals-prod_plugins vol:journals-dev_plugins
 ```
 
 The SQL dump is slightly more annoying; you *could* rsync, but that's not
@@ -426,7 +426,7 @@ Then:
 - Stop dev and empty its db volume, since MariaDB only imports into an empty
   database. Don't `podman volume rm` it (see [Volume files](#volume-files)).
   ```bash
-  podman run --rm --entrypoint find -v ojs-dev_db:/vol docker.io/mariadb:12 /vol -mindepth 1 -delete
+  podman run --rm --entrypoint find -v journals-dev_db:/vol docker.io/mariadb:12 /vol -mindepth 1 -delete
   ```
 - Configure dev's compose stack to mount the SQL in
 - Start the DB container, wait for the import to complete, and shut it down
@@ -717,7 +717,7 @@ never starts or stops the site, so it works the same on servers and locally.
    Releases from before GitHub built our images (`v3.5.0.6-1.0.0` and older)
    aren't in the registry. Build the old release first (see [Rebuilding without
    a code change](#rebuilding-without-a-code-change)), or pass the image the
-   server built for itself, e.g., `localhost/ojs-prod_web:latest` (see `podman
+   server built for itself, e.g., `localhost/journals-prod_web:latest` (see `podman
    images`).
 5. Upgrade, with the snapshot `prepare` printed:
    ```bash

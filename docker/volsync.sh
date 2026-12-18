@@ -23,8 +23,8 @@ usage() {
   echo "Each of <src> and <dest> is a directory or vol:<volume name>"
   echo
   echo "Examples:"
-  echo "  $0 vol:ojs-prod_plugins /path/to/backup/plugins"
-  echo "  $0 --delete vol:ojs-prod_public-files vol:ojs-dev_public-files"
+  echo "  $0 vol:journals-prod_plugins /path/to/backup/plugins"
+  echo "  $0 --delete vol:journals-prod_public-files vol:journals-dev_public-files"
   exit 1
 }
 
