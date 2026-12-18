@@ -14,7 +14,7 @@
 # plugins volume from a new image, one per line: those in the volume that
 # neither the old image nor the new one has. Notes about plugins the upgrade
 # adds to or drops from core go to stderr, so the list can be redirected to a
-# file. See "Upgrading a site" in README.md.
+# file. See "Upgrading" in README.md.
 #
 # Rootless podman volumes are owned by subuids, so run this inside `podman
 # unshare` when reading them directly.

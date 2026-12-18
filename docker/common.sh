@@ -1,6 +1,7 @@
-# Shared by backup.sh and upgrade.sh, which source it from the checkout's root
-# (they refuse to run anywhere else). It finds the checkout's compose project,
-# and runs things in its database.
+# Shared by the scripts that work on a site's data (backup.sh, upgrade.sh,
+# mirror-from-prod.sh), which source it from the checkout's root (they refuse
+# to run anywhere else). It finds the checkout's compose project, and starts,
+# stops, and runs things in its containers.
 
 if [[ ! -f compose.yml || ! -f .env ]]; then
   echo "Run this from the checkout: the directory with compose.yml and .env" >&2
@@ -57,7 +58,7 @@ require_stopped() {
   if [[ -n $running ]]; then
     echo "These services are running, but the site must be stopped first:" >&2
     echo "$running" | sed 's/^/  /' >&2
-    echo "Stop it with systemctl (servers) or \"podman compose down\" (local)." >&2
+    echo "Stop it with \"podman compose down\" (or systemctl, on prod)." >&2
     exit 1
   fi
 }
@@ -82,4 +83,43 @@ wait_for_db() {
   done
   echo "The database wasn't ready after 3 minutes. Check its log (db.log)." >&2
   return 1
+}
+
+# Empties the given volumes (e.g., plugins), and copies the image's copy of
+# that directory (under /var/www/html) into each. This doesn't remove and
+# recreate the volumes, which can leave the old files in place: see "Volume
+# files" in README.md.
+reset_volumes() {
+  local image=$1 mounts=() dir
+  shift
+  for dir in "$@"; do
+    mounts+=(-v "$(volume "$dir"):/vols/$dir")
+  done
+
+  echo "Resetting $* to $image's files" >&2
+  podman run --rm --entrypoint sh "${mounts[@]}" "$image" -ec '
+    for dir in "$@"; do
+      find /vols/$dir -mindepth 1 -delete
+      cp -a /var/www/html/$dir/. /vols/$dir/
+    done' sh "$@"
+}
+
+# Starts the database (and only that) for the steps that need it
+start_db() {
+  podman compose up -d db >/dev/null
+  wait_for_db
+}
+
+# Stops everything, and makes sure it stopped, e.g., before emptying the
+# database's volume. `podman compose down` complains about every service that
+# has no container, so its output only matters if something is still running.
+stop_all() {
+  local out
+  out=$(podman compose down 2>&1) || true
+  if [[ -n $(running_services) ]]; then
+    echo "$out" >&2
+    echo "These services are still running after \"podman compose down\":" >&2
+    running_services | sed 's/^/  /' >&2
+    exit 1
+  fi
 }

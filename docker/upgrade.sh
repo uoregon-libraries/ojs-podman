@@ -10,8 +10,9 @@
 # rollback undoes an upgrade (or a failed one) with prepare's backup.
 #
 # Run it from the checkout as the podman user, with the site stopped. It never
-# starts or stops the site, since that differs between servers (systemd) and
-# local dev. See "Upgrading a site" in README.md for the whole process.
+# starts or stops the site, since prod does that with systemd, and staging and
+# local dev with podman compose. See "Upgrading" in README.md for the whole
+# process.
 set -euo pipefail
 
 usage() {
@@ -41,45 +42,6 @@ source ./docker/common.sh
 # The web image .env chooses
 new_image() {
   echo "$web_image:$(setting IMAGE_TAG)"
-}
-
-# Empties the given volumes (e.g., plugins), and copies the image's copy of
-# that directory (under /var/www/html) into each. This doesn't remove and
-# recreate the volumes, which can leave the old files in place: see "Volume
-# files" in README.md.
-reset_volumes() {
-  local image=$1 mounts=() dir
-  shift
-  for dir in "$@"; do
-    mounts+=(-v "$(volume "$dir"):/vols/$dir")
-  done
-
-  echo "Resetting $* to $image's files" >&2
-  podman run --rm --entrypoint sh "${mounts[@]}" "$image" -ec '
-    for dir in "$@"; do
-      find /vols/$dir -mindepth 1 -delete
-      cp -a /var/www/html/$dir/. /vols/$dir/
-    done' sh "$@"
-}
-
-# Starts the database (and only that) for the steps that need it
-start_db() {
-  podman compose up -d db >/dev/null
-  wait_for_db
-}
-
-# Stops everything, and makes sure it stopped: rollback empties the database's
-# volume next. `podman compose down` complains about every service that has no
-# container, so its output only matters if something is still running.
-stop_all() {
-  local out
-  out=$(podman compose down 2>&1) || true
-  if [[ -n $(running_services) ]]; then
-    echo "$out" >&2
-    echo "These services are still running after \"podman compose down\":" >&2
-    running_services | sed 's/^/  /' >&2
-    exit 1
-  fi
 }
 
 # Runs one of OJS's PHP tools in a new web container, as Apache's user (see
@@ -224,7 +186,7 @@ apply() {
 
   cat <<EOF
 
-Upgraded. Start the site and test it: see "Upgrading a site" in README.md.
+Upgraded. Start the site and test it: see "Upgrading" in README.md.
 Keep $snap until you're sure the upgrade worked. To undo it:
 
   ./docker/upgrade.sh rollback $snap
