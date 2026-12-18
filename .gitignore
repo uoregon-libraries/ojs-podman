@@ -6,3 +6,4 @@
 /docker/mirror-vars.sh
 /.env
 /logs
+/backups

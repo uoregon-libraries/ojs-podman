@@ -212,15 +212,14 @@ TPS requires some `.env` vars to run:
 
 ### Running under systemd
 
-On servers, the stack runs as a rootless podman *user* unit belonging to the
+On prod, the stack runs as a rootless podman *user* unit belonging to the
 podman user. That user needs lingering (`sudo loginctl enable-linger <user>`)
 so the unit starts at boot without anybody logging in.
 
 `systemd/ojs@.service` is a template unit, which keeps host paths out of the
 repo: the instance name is the checkout's path, escaped, and the unit uses that
 as its working directory. `/path/to/ojs/prod` becomes
-`ojs@path-to-ojs-prod.service`, so prod and dev can run side by side from one
-unit file.
+`ojs@path-to-ojs-prod.service`.
 
 Install it as the podman user, from the checkout:
 
@@ -249,6 +248,14 @@ Notes:
 - Stopping the unit runs `podman compose down`, which removes the containers
   (not volumes). Container logs survive since they're in `CONTAINER_LOG_DIR`.
 
+Staging runs with plain `podman compose` instead (see [Staging](#staging)). If
+staging's checkout still has an enabled unit, disable it from that checkout,
+or a reboot starts it back up:
+
+```bash
+systemctl --user disable --now "ojs@$(systemd-escape --path "$PWD").service"
+```
+
 ### Volume files
 
 Don't count on a volume's files being in podman's volume directory
@@ -266,13 +273,49 @@ So when a task needs a volume's files:
   unshare`) on the directory that really holds a volume's files. Name a volume
   as `vol:<name>`:
   ```bash
-  ./docker/volsync.sh vol:ojs-prod_plugins /path/to/backup/plugins
+  ./docker/volsync.sh vol:journals-prod_plugins /path/to/backup/plugins
   ```
-- To start a volume over, empty it from a container that mounts it (e.g., the
-  dev db volume in [Mirror prod to staging](#mirror-prod-to-staging-dev)).
-  Don't remove and recreate it: `podman volume rm` doesn't delete a device
-  directory's files, so the "new" volume still has them, and podman won't copy
-  an image's files into a volume that isn't empty.
+- To start a volume over, empty it from a container that mounts it, as
+  `mirror-from-prod.sh` and `upgrade.sh` do. Don't remove and recreate it:
+  `podman volume rm` doesn't delete a device directory's files, so the "new"
+  volume still has them, and podman won't copy an image's files into a volume
+  that isn't empty.
+
+## Backups
+
+`docker/backup.sh` backs up a site's database, plugins, private files, and
+public files. Run it as the podman user, from the checkout, while the database
+is running. The rest of the site can keep running: the database dump is a
+consistent snapshot, though files can change while they're copied.
+
+```bash
+./docker/backup.sh /path/to/backups
+```
+
+Each run makes a new snapshot directory named for when it started (e.g.,
+`/path/to/backups/20261217-140501`), with `db.sql` and a directory per volume.
+The files are huge, so a snapshot hard-links every file that hasn't changed
+since the snapshot before it, and only takes up the space of the database dump
+and what changed. Each snapshot is still a complete copy: deleting older ones
+doesn't affect it. The first one is a full copy, though, so make sure there's
+room.
+
+- `--no-files` skips the private and public files
+- `--keep <count>` deletes all but the newest `<count>` snapshots, counting the
+  new one, once it's done. Don't keep upgrade snapshots (see
+  [Upgrading](#upgrading)) in the same directory as scheduled backups that use
+  `--keep`, or they'll be deleted with the rest.
+- A run that fails leaves its snapshot as `<snapshot>.partial`, which `--keep`
+  and later runs ignore. Delete it once you've seen what went wrong.
+- Like the volumes' files, the snapshots' files belong to subuids (see [Volume
+  files](#volume-files)), so delete one yourself with `podman unshare rm -rf
+  /path/to/backups/<snapshot>`
+- The cache isn't backed up, since OJS rebuilds it
+- `.env` isn't backed up either, but a restored site needs the same secrets
+  (see `.env.example`), so keep a copy somewhere safe
+- To restore, stop the site, load `db.sql` into an empty database, and copy
+  the volumes back with `volsync.sh --delete`. `docker/upgrade.sh rollback`
+  does this for the database and plugins (see [Production](#production)).
 
 ## Images
 
@@ -331,6 +374,10 @@ Name the services (plus `smtpdebug` where the stack has it): a plain `pull`
 also pulls the database image, and a MariaDB upgrade shouldn't slip in with a
 PHP fix.
 
+On staging, restart with `podman compose down` and `podman compose up -d`
+instead of `systemctl`. A plain `up -d` can leave the containers on the old
+images when the tag hasn't changed.
+
 To roll back a rebuild, set `IMAGE_TAG` to the previous build's dated tag
 (each package's page in GitHub lists them), and deploy that. Once a fixed
 build is out, set it back to the release tag: a dated tag never moves, so a
@@ -349,52 +396,31 @@ image.
 
 *Our "dev" site isn't really dev, but we named it that, so we're stuck with it.*
 
-Mirroring data from production to dev is easiest done on the container host via
-rsync and SQL exports.
+`docker/mirror-from-prod.sh` replaces staging's database, plugins, private
+files, and public files with copies of prod's. Run it as the podman user, from
+staging's checkout, with staging stopped and prod running. Pass it prod's
+compose project:
 
 ```bash
-# (ssh into the server as the podman user, and cd to the dev checkout)
-
-# Mirror raw files (see "Volume files" above for why this uses volsync.sh)
-./docker/volsync.sh -vP --delete --exclude=usageStats/archive/ --exclude=temp/ vol:ojs-prod_private-files vol:ojs-dev_private-files
-./docker/volsync.sh -vP --delete vol:ojs-prod_public-files vol:ojs-dev_public-files
-
-# Read "Mirroring plugins" below before using this to test an upgrade
-./docker/volsync.sh -vP --delete vol:ojs-prod_plugins vol:ojs-dev_plugins
+podman compose down
+./docker/mirror-from-prod.sh journals-prod
 ```
 
-The SQL dump is slightly more annoying; you *could* rsync, but that's not
-recommended: you have to shut down prod to avoid copying files that are in use,
-and if there's any version difference in prod's MariaDB and dev's, you'll run
-into problems and have to do a DB dump anyway.
+- It asks before changing anything. It also won't run unless staging's `.env`
+  has `OJS_SMTP_SERVER=smtpdebug`, since prod's data has real people's email
+  addresses (see [Email debugging](#email-debugging)). Prod never uses
+  smtpdebug, so that also keeps it from running in prod's checkout.
+- The database comes straight from prod's running database, as one consistent
+  dump. It keeps the sessions table, but not its rows (see below), and drops
+  prod's queued jobs, since prod runs those.
+- Then it copies the files with `volsync.sh --delete`, skipping temp files and
+  usage stats archives. The first mirror copies everything, which takes a
+  while, but later ones only copy what changed.
+- It resets staging's cache to the web image's files, since the cache holds
+  copies of the old database's settings.
 
-*(This can also be a risk with the rsync commands above, but a half-written PDF
-only messes up displaying, while a half-written MariaDB table means the
-database won't start up.)*
-
-```bash
-# (as the podman user, *not* inside the rootless namespace)
-
-# We export the structure separately from the data. I don't remember why, but
-# it was important!
-#
-# The data skips the sessions table (see below)
-export devpath=/path/to/ojs/dev
-/usr/local/bin/podman-mysqldump.sh ojs-prod web -hdb -d ojs > $devpath/exports/db/001-struct.sql
-/usr/local/bin/podman-mysqldump.sh ojs-prod web -hdb -t --ignore-table=ojs.sessions ojs > $devpath/exports/db/002-data.sql
-```
-
-Then:
-
-- Stop dev and empty its db volume, since MariaDB only imports into an empty
-  database. Don't `podman volume rm` it (see [Volume files](#volume-files)).
-  ```bash
-  podman run --rm --entrypoint find -v ojs-dev_db:/vol docker.io/mariadb:12 /vol -mindepth 1 -delete
-  ```
-- Configure dev's compose stack to mount the SQL in
-- Start the DB container, wait for the import to complete, and shut it down
-- Remove the SQL override
-- Start the stack via systemd (see [Running under systemd](#running-under-systemd))
+Then start staging (`podman compose up -d`), or upgrade it (see
+[Staging](#staging)).
 
 ### Sessions and cookies
 
@@ -407,9 +433,9 @@ whole domain, so browsers send prod's session cookie to dev as well:
   login form. It defaults to the compose project name, which already differs,
   and prod sets it to "OJSSID".
 - Prod's sessions mustn't reach dev's database, or a prod session cookie logs
-  you in on dev too. That's why the data dump skips the sessions table. If dev
-  ends up with prod's sessions anyway (e.g., from an older dump), empty the
-  table:
+  you in on dev too. That's why the mirror skips the sessions' rows (as does
+  `mirror.sh`, for local copies). If dev ends up with prod's sessions anyway
+  (e.g., from an older dump), empty the table:
 
   ```bash
   podman compose exec db sh -c 'mariadb -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE" -e "TRUNCATE sessions"'
@@ -417,9 +443,9 @@ whole domain, so browsers send prod's session cookie to dev as well:
 
 ### Mirroring plugins
 
-Mirror the plugins volume too, so dev gets prod's non-core plugins. To test an
-upgrade on dev, follow [Upgrading a site](#upgrading-a-site), which resets the
-volume to the new image's plugins. Don't just start the new image on the
+The mirror copies prod's plugins volume, so dev gets prod's non-core plugins.
+To test an upgrade on dev, follow [Staging](#staging), which resets the volume
+to the new image's plugins. Don't just start the new image on the
 mirrored volume: it would keep prod's copies of the *old* core plugins, since
 OJS keeps core and non-core plugins in the same directory.
 
@@ -428,27 +454,27 @@ OJS keeps core and non-core plugins in the same directory.
 *("Development" in this case means running OJS locally, not doing work on the
 OJS project itself.)*
 
-Local development is currently just for standing up an empty OJS site just to
-prepare for production. Once we're in production we'll likely alter this a lot
-so that local dev is useful for testing out prod data with new themes, plugins,
-etc.
-
 ### Mirroring production locally
 
-There are scripts to help copy data through ssh from inside running containers:
-`docker/mirror.sh` (for SQL) and `docker/rsync-from-prod.sh` (for volumes).
-They're not getting documented here for the moment, just read the scripts. They
-need a rename and maybe a merge, they're a bit confusing, but they get you SQL
-data and volume exports.
+Two scripts copy prod's data over ssh. They rely on the server-side setup from
+our "podman-rsync-proxy" project, and read the server's details from
+`docker/mirror-vars.sh`, which isn't in git: see what the scripts use (your ssh
+username, the server, prod's compose project, etc.), and set those in it.
+
+- `./docker/mirror.sh` dumps prod's database into `exports/db/001-struct.sql`
+  and `exports/db/002-data.sql`. It skips prod's sessions (see [Sessions and
+  cookies](#sessions-and-cookies)).
+- `./docker/rsync-from-prod.sh /path/to/mirror` copies prod's public files,
+  private files, and plugins into `/path/to/mirror/public-files`, etc.
 
 Production volumes are *huge*, so be prepared for a slow mirror the first time.
 If you keep the data long-term, though, subsequent mirrors are faster since we
 use rsync.
 
 Don't just set up your compose stack to use all the mirrored volumes directly!
-The public and private files are probably fine to use, but prod's config will
-definitely not work in local dev, and mirrored plugins need special handling in
-an upgrade (see [Upgrading a site](#upgrading-a-site)).
+The public and private files are probably fine to use, but mirrored plugins
+need special handling in an upgrade (see [Local dev: testing the
+upgrade](#local-dev-testing-the-upgrade)).
 
 ### Setting up admins
 
@@ -504,6 +530,10 @@ for instance.
 Captured emails can also be browsed at `/smtp-debug-logs/`, e.g.,
 `http://localhost:8080/smtp-debug-logs/`.
 
+Staging must always use smtpdebug: it runs on a copy of prod's data, so any
+other mail server would email prod's users. `mirror-from-prod.sh` refuses to
+run otherwise.
+
 ## Upgrading
 
 Upgrading has two parts: updating this repo for the new OJS version, then
@@ -513,7 +543,30 @@ database upgrades, plugin changes, etc.
 
 [ojs-upgrade]: <https://docs.pkp.sfu.ca/dev/upgrade-guide/en/>
 
-### Updating the repo
+Try each upgrade locally first, then on staging, where journal staff test
+it, and only then on prod.
+
+### Plugins
+
+OJS keeps gallery and uploaded plugins in the same directory as its core
+plugins, so this is annoying. Then podman only copies an image's files into a
+volume the first time a container mounts it, and only if it's empty (which is
+good, but important to know), so a new image never updates the core plugins in
+an existing volume.
+
+When doing a build upgrade, we can generally reinstall plugins in place: back
+up the volume, reset it to the new image's plugins, copy the non-core plugins
+back in, and only then run OJS's upgrade tool. The upgrade only installs (and
+records versions for) the plugins it finds on disk. PKP's guide has us
+reinstall after the upgrade, but then the site is broken in the interim.
+
+For a bigger upgrade, we either have to check each plugin (via [PKP's XML
+plugin list][pkp-plugin-xml]) or else just follow the PKP guide and let the
+site break briefly.
+
+[pkp-plugin-xml]: <https://pkp.sfu.ca/ojs/xml/plugins.xml>
+
+### Local dev: updating the repo
 
 This can be done in a local development instance with no risk to production or
 our dev-slash-staging environment.
@@ -542,169 +595,220 @@ our dev-slash-staging environment.
 - Release: once it's merged, tag it (see [Tagging in git](#tagging-in-git)).
   GitHub then builds the images that upgrading a site needs.
 
-### Upgrading a site
+### Local dev: testing the upgrade
 
-Also done in dev. Get a fresh mirror of prod (see [Mirror prod to
-staging](#mirror-prod-to-staging-dev)), and only upgrade prod when the dev
-upgrade is good.
+Before staging, try the upgrade on a local copy of prod. It takes a few
+minutes, and gives a check sanity check that things aren't broken in an obvious
+way. Staging is still required, though: devs can see that the upgrade worked,
+but journal staff are the ones who know whether OJS still works for them.
 
-#### Plugins
+It's much like [staging](#staging), except:
 
-OJS keeps gallery and uploaded plugins in the same directory as its core
-plugins, so this is annoying. Then podman only copies an image's files into a
-volume the first time a container mounts it, and only if it's empty (which is
-good, but important to know), so a new image never updates the core plugins in
-an existing volume.
+- It loads prod's database and plugins from your local mirror, rather than
+  with `mirror-from-prod.sh`, and can do without prod's private and public
+  files, which the upgrade doesn't touch
+- You build the new images rather than pulling them, so `IMAGE_TAG` stays
+  `dev`
 
-When doing a build upgrade, we can generally reinstall plugins in place: back
-up the volume, reset it to the new image's plugins, copy the non-core plugins
-back in, and only then run OJS's upgrade tool. The upgrade only installs (and
-records versions for) the plugins it finds on disk. PKP's guide has us
-reinstall after the upgrade, but then the site is broken in the interim.
+You'll need:
 
-For a bigger upgrade, we either have to check each plugin (via [PKP's XML
-plugin list][pkp-plugin-xml]) or else just follow the PKP guide and let the
-site break briefly.
+- A local stack (see [Setup](#setup)) with most of the dev defaults kept, and
+  `./exports/db` mounted into the db service (uncomment the mount from the
+  example compose override)
+- Prod's database and plugins (see [Mirroring production
+  locally](#mirroring-production-locally)).
+  ```bash
+  ./docker/mirror.sh
+  ./docker/rsync-from-prod.sh [/path/to/mirror]
+  ```
 
-[pkp-plugin-xml]: <https://pkp.sfu.ca/ojs/xml/plugins.xml>
+Then, from the checkout:
+
+1. Check out the new version, stop the stack, and build the new images:
+   ```bash
+   podman compose down
+   podman compose build
+   ```
+2. Load prod's data: empty the database volume, so MariaDB loads `exports/db`
+   the next time it starts, and use prod's data in your local volumes. Make
+   sure your compose setup will use the synced data!
+3. Back up, and list the plugins to put back, passing the release tag prod
+   runs. (Re-create volumes if you're a `podman-compose down -v` addict, e.g.,
+   `podman compose up --no-start && pc down`):
+   ```bash
+   ./docker/upgrade.sh prepare --no-files ./backups v3.5.0.6-1.0.0
+   ```
+   Starting the database loads prod's dump first, so this can take a minute or
+   two (and the first time, pulling prod's images can take much longer). Check
+   the plugin list it prints, as in the [production steps](#steps).
+4. Upgrade, with the snapshot `prepare` printed:
+   ```bash
+   ./docker/upgrade.sh apply backups/<snapshot>
+   ```
+5. Start the stack and try the site at <http://localhost:8080>. To log in, give
+   your prod account a local password (see [Setting up
+   admins](#setting-up-admins)).
+
+To try again (e.g., after fixing something), stop the stack and roll back,
+which puts back prod's database and plugins from the snapshot. Then go back to
+step 4. Ignore what rollback says about the checkout and `IMAGE_TAG`: that's for
+prod.
+
+```bash
+podman compose down
+./docker/upgrade.sh rollback backups/<snapshot>
+```
+
+### Staging
+
+*Upgrade staging first*, on a fresh mirror of prod, so journal staff can test
+it. Only upgrade prod when the staging upgrade is good.
+
+Staging runs with plain `podman compose`, not systemd. Systemd works, but it
+adds complexity, and its unit names are confusingly close to prod's. Staging
+rarely needs to run for more than a week, and losing it to a reboot is almost
+never a big deal.
+
+As the podman user, from staging's checkout:
+
+1. Stop staging. Don't wait for its job queue: the mirror replaces it.
+   ```bash
+   podman compose down
+   ```
+   **Do not** use `podman compose down -v`. If you happen to be in the wrong
+   directory, you will be a very sad panda.
+2. Update the checkout to the new release, set `IMAGE_TAG` in `.env` to its
+   tag, and pull its images. (GitHub must have built them already: see [Local
+   dev: updating the repo](#local-dev-updating-the-repo).)
+   ```bash
+   podman compose pull web worker scheduler proxy tps smtpdebug
+   ```
+3. Mirror prod (see [Mirror prod to staging](#mirror-prod-to-staging-dev)).
+   Do this every time, even if staging was mirrored recently, so the test runs
+   on what prod has now. Don't keep wasting time like I did, staging an
+   upgrade against the wrong data!
+   ```bash
+   ./docker/mirror-from-prod.sh journals-prod
+   ```
+4. Back up staging's database and plugins, and list the plugins to put back.
+   Pass *prod's* release tag, whatever staging ran before: the plugins came
+   from prod, so their core plugins came from prod's image.
+   ```bash
+   ./docker/upgrade.sh prepare --no-files ./backups v3.5.0.6-1.0.0
+   ```
+   *Use `--no-files`!!* Staging's files are already a copy of prod's, and
+   backing them up eats a lot of disk. Check the plugin list it prints, as in
+   the [production steps](#steps).
+5. Upgrade, with the snapshot `prepare` printed:
+   ```bash
+   ./docker/upgrade.sh apply backups/<snapshot>
+   ```
+6. Start staging, check it yourself (as in step 7 of the [production
+   steps](#steps)), then hand it to journal staff:
+   ```bash
+   podman compose up -d
+   ```
+
+To try again (e.g., after fixing something), stop staging and roll back,
+which puts back the mirrored database and plugins. Then go back to step 5.
+Ignore what rollback says about the checkout and `IMAGE_TAG`: that's for prod.
+For a fresh copy of prod instead, go back to step 3.
+
+```bash
+podman compose down
+./docker/upgrade.sh rollback backups/<snapshot>
+```
+
+Once staging is done with them, delete the snapshots in `./backups` (which git
+ignores). Like any snapshot, their files belong to subuids, so use `podman
+unshare rm -rf backups/<snapshot>`.
+
+### Production
+
+Only upgrade prod once the staging upgrade is good. Prod runs under systemd
+(see [Running under systemd](#running-under-systemd)).
 
 #### Steps
 
-These examples use `ojs-prod` as the compose project name. All commands are run
-as the podman user, and from the checkout location (e.g., `/srv/journals/app`).
-They never read or write a volume's files through a host path, since volumes
-may not be where podman says they are (see [Volume files](#volume-files)).
+Run everything as the podman user, from prod's checkout (e.g.,
+`/srv/journals/app`). `docker/upgrade.sh` does the error-prone parts in two
+steps, `prepare` and `apply`, so you can check its plugin list in between. It
+never starts or stops the site.
 
-1. Wait for the job queue to be empty:
+1. Wait for the job queue to be empty. (`prepare` checks too, but by then the
+   site is stopped, so it's quicker to check now.)
    ```bash
    podman compose exec -u www-data web php lib/pkp/tools/jobs.php total
    ```
 2. Stop the stack, then update the checkout to the new version, since the next
    steps use its scripts. (GitHub must have built its images already: see
-   [Updating the repo](#updating-the-repo).)
+   [Local dev: updating the repo](#local-dev-updating-the-repo).)
    ```bash
    systemctl --user stop "ojs@$(systemd-escape --path "$PWD")"
    ```
-3. Back up the database and the plugins volume. Give MariaDB a few seconds to
-   start before the dump, and make sure the dump's last line says "Dump
-   completed":
+3. Switch to the new release's images: set `IMAGE_TAG` in `.env` to the new
+   release tag, and pull them.
    ```bash
-   backup=/path/to/backups/ojs-upgrade-$(date +%F)
-   mkdir -p $backup
-   podman compose up -d db
-   podman compose exec -T db sh -c 'mariadb-dump -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' > $backup/db.sql
-   tail -n1 $backup/db.sql
-   ./docker/volsync.sh vol:ojs-prod_plugins $backup/plugins
-   ```
-   PKP's guide says to back up the private and public files too. They're huge,
-   so keep those in a directory you reuse between upgrades, where rsync only
-   copies what changed:
-   ```bash
-   mkdir -p /path/to/backups/ojs-files
-   for vol in private-files public-files; do
-     ./docker/volsync.sh --delete vol:ojs-prod_$vol /path/to/backups/ojs-files/$vol
-   done
-   ```
-4. Switch to the new release's images: set `IMAGE_TAG` in `.env` to the new
-   release tag, and pull them. The old images keep their own tag, so they're
-   still around for the plugin list (step 5) and rolling back. The next steps
-   use `old` and `new` for the two tags:
-   ```bash
-   old=v3.5.0.3-1.0.1
-   new=v3.5.0.6-1.1.0
    podman compose pull web worker scheduler proxy tps
    ```
-5. List the non-core plugins to put back. The list only has plugins neither
-   image has. Read the notes it prints about plugins that the new version adds
-   to or drops from core.
+4. Back up the site, and list the plugins to put back. Pass the release tag the
+   site ran *before the upgrade* (or a full image name):
    ```bash
-   podman unshare ./docker/plugin-diff.sh --upgrade $backup/plugins image:ghcr.io/uoregon-libraries/ojs-web:$old image:ghcr.io/uoregon-libraries/ojs-web:$new > $backup/restore.txt
-   cat $backup/restore.txt
+   ./docker/upgrade.sh prepare /path/to/backups v3.5.0.6-1.0.0
    ```
-   Check the list by eye, too: it assumes the volume's core plugins came from
-   the image that was running. If they came from an older image (e.g., an
-   earlier upgrade didn't reset the volume), any core plugins dropped since
-   then show up as non-core.
-6. Reset the plugins and cache volumes to the new image's files: empty each
-   one, and copy in the image's copy of that directory. Don't remove and
-   recreate the volumes instead, which can leave the old files in place (see
-   [Volume files](#volume-files)).
+   It starts the database, backs up the site with `backup.sh` (see
+   [Backups](#backups)), and lists the non-core plugins in the snapshot's
+   `restore.txt`. Read the notes it prints about plugins the new version adds
+   to or drops from core, and check the list by eye:
+   - It assumes the volume's core plugins came from the old image. If they came
+     from an older one (e.g., an earlier upgrade didn't reset the volume), any
+     core plugins dropped since then show up as non-core: delete them from the
+     list.
+   - For a bigger upgrade, delete any plugins you'll reinstall through the
+     gallery instead (see [Plugins](#plugins))
+
+   Don't use `--no-files` here: PKP's guide says to back up the private and
+   public files.
+
+   Releases from before GitHub built our images (`v3.5.0.6-1.0.0` and older)
+   weren't in the registry to begin with. `v3.5.0.6-1.0.0` has been built
+   since, but for an older one, build it first (see [Rebuilding without a code
+   change](#rebuilding-without-a-code-change)), or pass the image the server
+   built for itself, e.g., `localhost/journals-prod_web:latest` (see `podman
+   images`).
+5. Upgrade, with the snapshot `prepare` printed:
    ```bash
-   podman run --rm --entrypoint sh \
-     -v ojs-prod_plugins:/vols/plugins -v ojs-prod_cache:/vols/cache \
-     ghcr.io/uoregon-libraries/ojs-web:$new -ec '
-       for d in plugins cache; do
-         find /vols/$d -mindepth 1 -delete
-         cp -a /var/www/html/$d/. /vols/$d/
-       done'
+   ./docker/upgrade.sh apply /path/to/backups/<snapshot>
    ```
-7. For a build upgrade, you can put the non-core plugins back (bigger upgrades
-   require a plugin reinstall through the gallery UI):
+   It resets the plugins and cache volumes to the new image's files, and puts
+   back the plugins in `restore.txt`. (It empties the volumes rather than
+   removing and recreating them, which can leave the old files in place: see
+   [Volume files](#volume-files).) Then it runs OJS's upgrade tool, but only if
+   `check` says the database is older than the code. The upgrade's output is
+   saved to the snapshot's `upgrade.log`.
+6. Start the stack:
    ```bash
-   ./docker/volsync.sh --files-from=$backup/restore.txt $backup/plugins vol:ojs-prod_plugins
-   ```
-8. Run OJS's upgrade tool. `check` should show the old and new versions you
-   expect. The upgrade can take a while, so keep its output.
-   ```bash
-   podman compose run --rm -T web setpriv --reuid=www-data --regid=www-data --init-groups php tools/upgrade.php check
-   podman compose run --rm -T web setpriv --reuid=www-data --regid=www-data --init-groups php tools/upgrade.php upgrade | tee $backup/upgrade.log
-   ```
-9. Shut down the database the steps above started, and start the stack
-   through systemd:
-   ```bash
-   podman compose down
    systemctl --user start "ojs@$(systemd-escape --path "$PWD")"
    ```
-10. Test the site with the checklist in PKP's guide ("Test the Upgrade"), and
-    make sure every journal's theme loads, since most of prod's themes come
-    from the gallery. To see which gallery plugins have newer releases for the
-    new version (they can be upgraded from the gallery as usual):
-    ```bash
-    podman compose exec -u www-data web php lib/pkp/tools/plugins.php list | grep installedVersionOlder
-    ```
+7. Test the site with the checklist in PKP's guide ("Test the Upgrade"), and
+   make sure every journal's theme loads, since most of prod's themes come
+   from the gallery. To see which gallery plugins have newer releases for the
+   new version (they can be upgraded from the gallery as usual):
+   ```bash
+   podman compose exec -u www-data web php lib/pkp/tools/plugins.php list | grep installedVersionOlder
+   ```
 
-Keep the backups until you're sure the upgrade worked. To roll back:
+Keep the snapshot until you're sure the upgrade worked. To roll back, stop the
+stack, and from the new release's checkout (an older one may not have the
+script):
 
-- Stop the stack, check out the previous release, and set `IMAGE_TAG` back to
-  the old tag
-- Load `db.sql` into an *empty* database, e.g., by emptying the db volume and
-  importing, like in [Mirror prod to staging](#mirror-prod-to-staging-dev).
-  Loading it over the upgraded database leaves behind the tables the upgrade
-  added, which can trip up the next upgrade attempt.
-- Reset the plugins and cache volumes (step 6, with `$old` in place of
-  `$new`), then copy the whole plugins backup in: `./docker/volsync.sh
-  --delete $backup/plugins vol:ojs-prod_plugins`
-- Shut down the database and start the stack (step 9)
+```bash
+./docker/upgrade.sh rollback /path/to/backups/<snapshot>
+```
 
-## Custom OJS Work
-
-We don't yet have a setup for doing actual OJS dev: right now the "dev" compose
-example is more for running a test of the app locally and figuring out things
-like settings in a safe environment.
-
-To do development, you could clone an OJS fork and mount that into a running
-container at `/var/www/html`. But be aware that will result in a really weird
-local filesystem, and you'll have to do some manual work to get things up and
-running. The config file will need to be rendered from the base config (or
-recreated by OJS), and the public and cache directories, which are currently
-volumes, will be a bit of a mess with how docker and podman manage a volume
-that's mounted in as a subdirectory of another volume (your OJS code would be
-the parent directory).
-
-Ideas:
-
-- Go back to the approach of a wholly separate prod and dev compose file,
-  instead of trying to have a shared base. The prod config would define volumes
-  for data we need to be able to preserve across container startups, while in
-  dev there would be a single volume for everything in `/var/www/html`.
-- Look into compose providers for podman that allow the `!reset` directive so
-  volumes could be reset if needed, allowing dev to be volume-free if we truly
-  want that, while keeping the setup more flexible.
-- Provide an override example for dev which simply changes the volume targets.
-  e.g., "public-files" could be `/var/local/foo` instead of
-  `/var/www/html/public`, making it effectively unused.
-- Don't mount the base dir at all: mount in directories that are relevant for
-  editing code one at a time (e.g., `templates`, `js`, ...). Tedious, but keeps
-  things consistent with how we do most compose projects. Big downside would be
-  not remembering to mount something you're editing, and wondering why changes
-  aren't reflected.
+After asking first, it loads the snapshot's `db.sql` into an *empty*
+database: loading it over the upgraded one would leave behind the tables the
+upgrade added, which can trip up the next upgrade. It also resets the cache to
+the old image's files, and puts back the whole plugins backup. Then check out
+the previous release, set `IMAGE_TAG` back to its tag, and start the stack.
+(A release from before `IMAGE_TAG` builds its own images instead.)
